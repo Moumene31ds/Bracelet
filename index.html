@@ -1,0 +1,1817 @@
+<!DOCTYPE html>
+<html lang="ar" dir="ltr">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Lumière Bracelets — أساور مخصصة</title>
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;1,9..40,300&display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
+
+<script type="module">
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
+import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged }
+  from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
+import { getFirestore, collection, addDoc, getDocs, doc, updateDoc, deleteDoc,
+  query, orderBy, onSnapshot, serverTimestamp, getDoc, setDoc, increment }
+  from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
+
+// ═══════════════════════════════════════════════════════════════
+// FIREBASE CONFIG — replace with your own project credentials
+// ═══════════════════════════════════════════════════════════════
+const firebaseConfig = {
+  apiKey: "AIzaSyCW6bi6G4g0NNwWVpfENxSdwq9ezreNdC4",
+  authDomain: "bracelet-666b1.firebaseapp.com",
+  projectId: "bracelet-666b1",
+  storageBucket: "bracelet-666b1.firebasestorage.app",
+  messagingSenderId: "437477341823",
+  appId: "1:437477341823:web:fe6dd12825a8ab20171d4a"
+};
+
+const ADMIN_EMAIL = "attouabdelkarim2@gmail.com";
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+
+// expose globally
+window._fb = { auth, db, collection, addDoc, getDocs, doc, updateDoc, deleteDoc,
+  query, orderBy, onSnapshot, serverTimestamp, getDoc, setDoc, increment,
+  GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged, ADMIN_EMAIL };
+
+// Auth state listener
+onAuthStateChanged(auth, (user) => {
+  window._fbUser = user;
+  if (user) {
+    document.getElementById('authBtn').innerHTML =
+      `<img src="${user.photoURL||''}" class="w-6 h-6 rounded-full inline mr-1" onerror="this.style.display='none'"/>
+       ${user.email === ADMIN_EMAIL ? '👑 Admin' : user.displayName || user.email.split('@')[0]}`;
+    if (user.email === ADMIN_EMAIL) {
+      document.getElementById('adminNavBtn').style.display = 'flex';
+    }
+  } else {
+    document.getElementById('authBtn').textContent = '🔐 تسجيل الدخول';
+    document.getElementById('adminNavBtn').style.display = 'none';
+    if (window._adminOpen) closeAdminPanel();
+  }
+});
+
+window.firebaseLogin = async () => {
+  try {
+    const provider = new GoogleAuthProvider();
+    await signInWithPopup(auth, provider);
+  } catch(e) { showToast('❌ فشل تسجيل الدخول'); }
+};
+window.firebaseLogout = async () => {
+  await signOut(auth);
+  showToast('👋 تم تسجيل الخروج');
+};
+
+// ── Save order to Firestore ──
+window.saveOrderToFirestore = async (orderData) => {
+  const { addDoc, collection, serverTimestamp } = window._fb;
+  const ref = await addDoc(collection(db, 'orders'), {
+    ...orderData,
+    createdAt: serverTimestamp(),
+    status: 'pending'
+  });
+  // Update stats
+  const statsRef = doc(db, 'stats', 'global');
+  const statsSnap = await getDoc(statsRef);
+  if (statsSnap.exists()) {
+    await updateDoc(statsRef, {
+      totalOrders: increment(1),
+      totalRevenue: increment(orderData.total),
+      pendingOrders: increment(1)
+    });
+  } else {
+    await setDoc(statsRef, {
+      totalOrders: 1, totalRevenue: orderData.total,
+      pendingOrders: 1, completedOrders: 0
+    });
+  }
+  return ref.id;
+};
+
+// ── Admin: load orders realtime ──
+window.listenOrders = (cb) => {
+  const q = query(collection(db, 'orders'), orderBy('createdAt','desc'));
+  return onSnapshot(q, snap => {
+    const orders = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    cb(orders);
+  });
+};
+
+// ── Admin: load stats ──
+window.loadStats = async () => {
+  const snap = await getDoc(doc(db, 'stats', 'global'));
+  return snap.exists() ? snap.data() : { totalOrders:0, totalRevenue:0, pendingOrders:0, completedOrders:0 };
+};
+
+// ── Admin: update order status ──
+window.updateOrderStatus = async (id, status) => {
+  const ref = doc(db, 'orders', id);
+  const snap = await getDoc(ref);
+  const old = snap.data();
+  await updateDoc(ref, { status });
+  const statsRef = doc(db, 'stats', 'global');
+  if (old.status === 'pending' && status === 'completed') {
+    await updateDoc(statsRef, { pendingOrders: increment(-1), completedOrders: increment(1) });
+  } else if (old.status === 'completed' && status === 'pending') {
+    await updateDoc(statsRef, { pendingOrders: increment(1), completedOrders: increment(-1) });
+  }
+  showToast('✅ تم تحديث الحالة');
+};
+
+// ── Admin: delete order ──
+window.deleteOrder = async (id) => {
+  const result = await Swal.fire({
+    title: 'هل أنت متأكد من حذف هذا الطلب؟',
+    icon: 'warning',
+    showCancelButton: true,
+    confirmButtonColor: '#dc2626',
+    cancelButtonColor: '#a78bca',
+    confirmButtonText: 'نعم',
+    cancelButtonText: 'إلغاء',
+    background: 'rgba(255, 255, 255, 0.95)',
+    customClass: { popup: 'glass-sm rounded-3xl' }
+  });
+  if (!result.isConfirmed) return;
+
+  const snap = await getDoc(doc(db, 'orders', id));
+  const data = snap.data();
+  await deleteDoc(doc(db, 'orders', id));
+  const statsRef = doc(db, 'stats', 'global');
+  await updateDoc(statsRef, {
+    totalOrders: increment(-1),
+    totalRevenue: increment(-data.total),
+    pendingOrders: data.status === 'pending' ? increment(-1) : increment(0),
+    completedOrders: data.status === 'completed' ? increment(-1) : increment(0),
+  });
+  showToast('🗑️ تم حذف الطلب');
+};
+
+// ── Admin: save product ──
+window.saveProduct = async (productData) => {
+  if (productData.id) {
+    await updateDoc(doc(db, 'products', productData.id), productData);
+    showToast('✏️ تم تعديل المنتج');
+  } else {
+    await addDoc(collection(db, 'products'), { ...productData, createdAt: serverTimestamp() });
+    showToast('✅ تم إضافة المنتج');
+  }
+};
+
+window.deleteProduct = async (id) => {
+  const result = await Swal.fire({
+    title: 'حذف هذا المنتج؟',
+    icon: 'warning',
+    showCancelButton: true,
+    confirmButtonColor: '#dc2626',
+    cancelButtonColor: '#a78bca',
+    confirmButtonText: 'حذف',
+    cancelButtonText: 'إلغاء',
+    background: 'rgba(255, 255, 255, 0.95)',
+    customClass: { popup: 'glass-sm rounded-3xl' }
+  });
+  if (!result.isConfirmed) return;
+
+  await deleteDoc(doc(db, 'products', id));
+  showToast('🗑️ تم حذف المنتج');
+};
+
+window.listenProducts = (cb) => {
+  const q = query(collection(db, 'products'), orderBy('createdAt','desc'));
+  return onSnapshot(q, snap => {
+    cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+  });
+};
+</script>
+
+<style>
+:root {
+  --glass-bg: rgba(255,255,255,0.30);
+  --glass-border: rgba(255,255,255,0.50);
+  --glass-shadow: 0 8px 32px rgba(180,140,180,0.18);
+  --accent: #e07ba0;
+  --accent2: #a78bca;
+  --text: #3d2c3e;
+  --admin-dark: #1a0a2e;
+  --admin-purple: #7c3aed;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{font-family:'DM Sans',sans-serif;color:var(--text);min-height:100vh;
+  background:linear-gradient(135deg,#fde8f0 0%,#f3e8fd 20%,#e8f0fd 40%,#e8fdf3 60%,#fdf3e8 80%,#fde8f0 100%);
+  background-attachment:fixed;overflow-x:hidden}
+
+.blob{position:fixed;border-radius:50%;filter:blur(80px);opacity:.45;z-index:0;animation:blobFloat 12s ease-in-out infinite}
+.blob1{width:500px;height:500px;background:radial-gradient(circle,#f9c5d8,#f3a8c4);top:-100px;left:-100px;animation-delay:0s}
+.blob2{width:400px;height:400px;background:radial-gradient(circle,#c5d8f9,#a8c4f3);bottom:10%;right:-80px;animation-delay:-4s}
+.blob3{width:350px;height:350px;background:radial-gradient(circle,#d8c5f9,#c4a8f3);top:40%;left:30%;animation-delay:-8s}
+@keyframes blobFloat{0%,100%{transform:translate(0,0) scale(1)}33%{transform:translate(30px,-30px) scale(1.05)}66%{transform:translate(-20px,20px) scale(.97)}}
+
+.glass{background:var(--glass-bg);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  border:1px solid var(--glass-border);box-shadow:var(--glass-shadow);border-radius:20px}
+.glass-sm{background:rgba(255,255,255,.22);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
+  border:1px solid rgba(255,255,255,.4);box-shadow:0 4px 16px rgba(180,140,180,.12);border-radius:14px}
+
+nav{position:fixed;top:0;left:0;right:0;z-index:100;background:rgba(255,255,255,.25);
+  backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);
+  border-bottom:1px solid rgba(255,255,255,.45);box-shadow:0 2px 20px rgba(180,140,180,.10);
+  transition: all 0.3s ease;}
+
+.btn-primary{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;
+  font-family:'DM Sans',sans-serif;font-weight:500;border:none;cursor:pointer;border-radius:50px;
+  transition:all .3s cubic-bezier(.34,1.56,.64,1);position:relative;overflow:hidden;display:inline-block;text-align:center}
+.btn-primary::after{content:'';position:absolute;inset:0;background:linear-gradient(135deg,rgba(255,255,255,.2),transparent);opacity:0;transition:opacity .3s}
+.btn-primary:hover{transform:translateY(-2px) scale(1.04);box-shadow:0 10px 30px rgba(224,123,160,.4)}
+.btn-primary:hover::after{opacity:1}
+.btn-primary:active{transform:scale(.97)}
+.btn-ghost{background:rgba(255,255,255,.35);border:1px solid rgba(255,255,255,.6);color:var(--text);
+  font-family:'DM Sans',sans-serif;font-weight:400;cursor:pointer;border-radius:50px;
+  backdrop-filter:blur(8px);transition:all .25s ease;display:inline-block;text-align:center}
+.btn-ghost:hover{background:rgba(255,255,255,.55);transform:translateY(-1px)}
+
+.display-font{font-family:'Cormorant Garamond',serif}
+
+.hero-section{min-height:100vh;display:flex;align-items:center;justify-content:center;
+  padding:120px 24px 60px;position:relative;z-index:1}
+
+.bracelet-preview{display:flex;align-items:center;justify-content:center;gap:6px;
+  padding:18px 28px;background:rgba(255,255,255,.4);border:1px solid rgba(255,255,255,.6);
+  border-radius:50px;box-shadow:0 4px 20px rgba(224,123,160,.15);flex-wrap:wrap;
+  min-height:72px;position:relative;overflow:hidden}
+.bracelet-preview::before,.bracelet-preview::after{content:'';position:absolute;
+  top:50%;transform:translateY(-50%);width:18px;height:18px;
+  background:rgba(255,255,255,.7);border:2px solid rgba(200,160,200,.4);border-radius:50%}
+.bracelet-preview::before{left:8px}
+.bracelet-preview::after{right:8px}
+
+.letter-bead{width:40px;height:40px;border-radius:50%;display:flex;align-items:center;justify-content:center;
+  font-family:'Cormorant Garamond',serif;font-size:1.1rem;font-weight:600;color:#fff;
+  text-shadow:0 1px 3px rgba(0,0,0,.25);box-shadow:0 3px 10px rgba(0,0,0,.12),inset 0 1px 2px rgba(255,255,255,.3);
+  transition:all .3s cubic-bezier(.34,1.56,.64,1);animation:beadPop .4s cubic-bezier(.34,1.56,.64,1) both;flex-shrink:0}
+@keyframes beadPop{from{transform:scale(0) rotate(-20deg);opacity:0}to{transform:scale(1) rotate(0);opacity:1}}
+.spacer-bead{width:10px;height:10px;border-radius:50%;background:rgba(200,180,210,.6);flex-shrink:0}
+
+.color-swatch{width:36px;height:36px;border-radius:50%;cursor:pointer;border:3px solid transparent;
+  transition:all .25s cubic-bezier(.34,1.56,.64,1);box-shadow:0 2px 8px rgba(0,0,0,.12)}
+.color-swatch:hover{transform:scale(1.18)}
+.color-swatch.selected{border-color:#fff;box-shadow:0 0 0 3px var(--accent),0 4px 14px rgba(0,0,0,.18);transform:scale(1.15)}
+
+.material-toggle{display:flex;background:rgba(255,255,255,.3);border:1px solid rgba(255,255,255,.5);border-radius:50px;padding:4px;gap:4px}
+.material-btn{flex:1;padding:10px 16px;border-radius:50px;border:none;font-family:'DM Sans',sans-serif;font-size:.875rem;cursor:pointer;transition:all .3s ease;background:transparent;color:var(--text)}
+.material-btn.active{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;box-shadow:0 4px 14px rgba(224,123,160,.35)}
+
+.product-card{transition:all .35s cubic-bezier(.34,1.2,.64,1);position:relative;overflow:hidden}
+.product-card:hover{transform:translateY(-8px);box-shadow:0 20px 50px rgba(180,140,180,.25)}
+.product-card .overlay{position:absolute;inset:0;background:linear-gradient(180deg,transparent 50%,rgba(255,255,255,.15) 100%);opacity:0;transition:opacity .3s;border-radius:20px}
+.product-card:hover .overlay{opacity:1}
+.bracelet-img{width:100%;height:180px;border-radius:12px;display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden}
+
+.glass-input{background:rgba(255,255,255,.35);border:1px solid rgba(255,255,255,.55);border-radius:12px;
+  padding:12px 16px;font-family:'DM Sans',sans-serif;font-size:.95rem;color:var(--text);
+  width:100%;outline:none;transition:all .25s ease;backdrop-filter:blur(6px)}
+.glass-input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(224,123,160,.18);background:rgba(255,255,255,.5)}
+.glass-input::placeholder{color:rgba(61,44,62,.45)}
+
+.cart-badge{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;font-size:.65rem;font-weight:600;
+  border-radius:50%;width:18px;height:18px;display:flex;align-items:center;justify-content:center;
+  position:absolute;top:-6px;right:-6px;transition:all .3s cubic-bezier(.34,1.56,.64,1)}
+
+.cart-panel{position:fixed;right:0;top:0;bottom:0;width:360px;max-width:90vw;z-index:200;
+  transform:translateX(100%);transition:transform .4s cubic-bezier(.25,.46,.45,.94);display:flex;flex-direction:column;
+  background:rgba(255,255,255,.45);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);
+  border-left:1px solid rgba(255,255,255,.5);box-shadow:-10px 0 40px rgba(180,140,180,.18)}
+.cart-panel.open{transform:translateX(0)}
+
+.cart-overlay{position:fixed;inset:0;z-index:199;background:rgba(61,44,62,.18);backdrop-filter:blur(2px);
+  opacity:0;pointer-events:none;transition:opacity .35s}
+.cart-overlay.open{opacity:1;pointer-events:all}
+
+.reveal{opacity:0;transform:translateY(30px);transition:opacity .7s ease,transform .7s cubic-bezier(.25,.46,.45,.94)}
+.reveal.visible{opacity:1;transform:translateY(0)}
+
+.price-tag{font-family:'Cormorant Garamond',serif;font-size:1.5rem;font-weight:600;
+  background:linear-gradient(135deg,var(--accent),var(--accent2));-webkit-background-clip:text;
+  -webkit-text-fill-color:transparent;background-clip:text}
+
+.stars{color:#f9a825;letter-spacing:2px}
+.section-tag{display:inline-flex;align-items:center;gap:8px;background:rgba(255,255,255,.4);
+  border:1px solid rgba(255,255,255,.6);border-radius:50px;padding:6px 16px;font-size:.8rem;
+  font-weight:500;letter-spacing:.06em;text-transform:uppercase;color:var(--accent);backdrop-filter:blur(6px);margin-bottom:16px}
+
+.nav-links a{color:var(--text);text-decoration:none;font-size:.9rem;font-weight:400;opacity:.8;transition:opacity .2s}
+.nav-links a:hover{opacity:1}
+
+@keyframes shimmer{0%{background-position:-200% center}100%{background-position:200% center}}
+.shimmer-text{background:linear-gradient(90deg,var(--accent) 0%,var(--accent2) 25%,#89b4f7 50%,var(--accent2) 75%,var(--accent) 100%);
+  background-size:200% auto;-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text;animation:shimmer 4s linear infinite}
+
+.sparkle{position:absolute;pointer-events:none;animation:sparkleFloat 3s ease-in-out infinite;font-size:1.2rem;opacity:.6}
+@keyframes sparkleFloat{0%,100%{transform:translateY(0) rotate(0deg);opacity:.5}50%{transform:translateY(-12px) rotate(15deg);opacity:.9}}
+
+.summary-line{display:flex;justify-content:space-between;align-items:center;padding:10px 0;
+  border-bottom:1px solid rgba(255,255,255,.35);font-size:.9rem}
+
+.mobile-menu{position:fixed;inset:0;z-index:150;background:rgba(255,255,255,.6);backdrop-filter:blur(20px);
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:32px;
+  transform:translateX(-100%);transition:transform .4s cubic-bezier(.25,.46,.45,.94)}
+.mobile-menu.open{transform:translateX(0)}
+.mobile-menu a{font-family:'Cormorant Garamond',serif;font-size:2rem;font-style:italic;color:var(--text);text-decoration:none;opacity:.85;transition:opacity .2s,transform .2s}
+.mobile-menu a:hover{opacity:1;transform:scale(1.04)}
+
+.thread-line{height:3px;border-radius:2px;flex:1;transition:all .5s ease}
+
+/* ─── ADMIN PANEL ─── */
+.admin-panel{position:fixed;inset:0;z-index:500;display:flex;flex-direction:column;
+  background:linear-gradient(135deg,#0f0020 0%,#1a0a2e 40%,#0d1a2e 100%);
+  transform:translateY(100%);transition:transform .5s cubic-bezier(.25,.46,.45,.94);overflow:hidden}
+.admin-panel.open{transform:translateY(0)}
+
+.admin-sidebar{width:260px;flex-shrink:0;background:rgba(124,58,237,.08);
+  border-right:1px solid rgba(124,58,237,.2);display:flex;flex-direction:column;
+  padding:24px 16px;gap:4px;overflow-y:auto}
+.admin-main{flex:1;overflow-y:auto;padding:32px}
+
+.admin-nav-item{display:flex;align-items:center;gap:12px;padding:12px 16px;border-radius:12px;
+  cursor:pointer;font-size:.9rem;color:rgba(255,255,255,.65);transition:all .25s ease;border:none;
+  background:transparent;width:100%;text-align:left;font-family:'DM Sans',sans-serif}
+.admin-nav-item:hover{background:rgba(124,58,237,.15);color:#fff}
+.admin-nav-item.active{background:linear-gradient(135deg,rgba(124,58,237,.4),rgba(168,139,250,.2));
+  color:#fff;border:1px solid rgba(124,58,237,.3)}
+
+.admin-stat-card{background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);
+  border-radius:16px;padding:20px;transition:all .3s ease}
+.admin-stat-card:hover{background:rgba(255,255,255,.07);transform:translateY(-2px)}
+
+.admin-table{width:100%;border-collapse:collapse}
+.admin-table th{text-align:left;padding:12px 16px;font-size:.75rem;text-transform:uppercase;
+  letter-spacing:.08em;color:rgba(255,255,255,.4);border-bottom:1px solid rgba(255,255,255,.08)}
+.admin-table td{padding:14px 16px;font-size:.875rem;color:rgba(255,255,255,.8);
+  border-bottom:1px solid rgba(255,255,255,.05);vertical-align:middle}
+.admin-table tr:hover td{background:rgba(255,255,255,.03)}
+
+.status-badge{display:inline-flex;align-items:center;gap:4px;padding:4px 12px;border-radius:50px;font-size:.75rem;font-weight:500}
+.status-pending{background:rgba(251,191,36,.15);color:#fbbf24;border:1px solid rgba(251,191,36,.3)}
+.status-completed{background:rgba(34,197,94,.15);color:#22c55e;border:1px solid rgba(34,197,94,.3)}
+.status-cancelled{background:rgba(239,68,68,.15);color:#ef4444;border:1px solid rgba(239,68,68,.3)}
+.status-processing{background:rgba(99,102,241,.15);color:#818cf8;border:1px solid rgba(99,102,241,.3)}
+
+.admin-input{background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.15);
+  border-radius:10px;padding:10px 14px;font-family:'DM Sans',sans-serif;font-size:.9rem;
+  color:#fff;width:100%;outline:none;transition:all .25s ease}
+.admin-input:focus{border-color:var(--admin-purple);box-shadow:0 0 0 3px rgba(124,58,237,.2)}
+.admin-input::placeholder{color:rgba(255,255,255,.35)}
+
+.admin-btn{background:linear-gradient(135deg,#7c3aed,#a78bca);color:#fff;border:none;
+  padding:10px 20px;border-radius:10px;cursor:pointer;font-family:'DM Sans',sans-serif;
+  font-size:.875rem;font-weight:500;transition:all .25s ease}
+.admin-btn:hover{transform:translateY(-1px);box-shadow:0 6px 20px rgba(124,58,237,.4)}
+
+.admin-btn-danger{background:linear-gradient(135deg,#dc2626,#ef4444);color:#fff;border:none;
+  padding:8px 16px;border-radius:8px;cursor:pointer;font-size:.8rem;transition:all .25s}
+.admin-btn-danger:hover{opacity:.85}
+.admin-btn-sm{background:rgba(124,58,237,.3);border:1px solid rgba(124,58,237,.4);color:#a78bca;
+  padding:6px 12px;border-radius:8px;cursor:pointer;font-size:.8rem;transition:all .25s}
+.admin-btn-sm:hover{background:rgba(124,58,237,.5)}
+
+/* Charts */
+.mini-bar{height:6px;border-radius:3px;background:linear-gradient(90deg,#7c3aed,#a78bca);transition:width .8s ease}
+
+/* Scrollbar admin */
+.admin-panel ::-webkit-scrollbar{width:6px}
+.admin-panel ::-webkit-scrollbar-track{background:rgba(255,255,255,.03)}
+.admin-panel ::-webkit-scrollbar-thumb{background:rgba(124,58,237,.4);border-radius:3px}
+
+/* Search bar */
+.search-bar{background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.12);
+  border-radius:10px;padding:10px 14px;font-family:'DM Sans',sans-serif;font-size:.875rem;
+  color:#fff;outline:none;transition:all .25s}
+.search-bar:focus{border-color:rgba(124,58,237,.5)}
+.search-bar::placeholder{color:rgba(255,255,255,.3)}
+
+/* Wishlist heart */
+.wish-btn{background:rgba(255,255,255,.3);border:1px solid rgba(255,255,255,.5);
+  border-radius:50%;width:34px;height:34px;display:flex;align-items:center;justify-content:center;
+  cursor:pointer;font-size:1rem;transition:all .3s cubic-bezier(.34,1.56,.64,1)}
+.wish-btn:hover{transform:scale(1.2)}
+.wish-btn.loved{background:rgba(255,100,130,.2);border-color:rgba(255,100,130,.5)}
+
+/* Review stars input */
+.star-input{font-size:1.5rem;cursor:pointer;color:#d1d5db;transition:color .2s}
+.star-input.lit{color:#f9a825}
+
+/* Tab pills */
+.tab-pill{padding:8px 20px;border-radius:50px;cursor:pointer;font-size:.875rem;
+  border:1px solid rgba(255,255,255,.3);background:rgba(255,255,255,.15);
+  transition:all .25s ease;font-family:'DM Sans',sans-serif}
+.tab-pill.active{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;
+  border-color:transparent;box-shadow:0 4px 14px rgba(224,123,160,.3)}
+
+/* Loading spinner */
+.spinner{width:36px;height:36px;border:3px solid rgba(124,58,237,.2);
+  border-top-color:#7c3aed;border-radius:50%;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+/* Notification dot */
+.notif-dot{width:8px;height:8px;background:#ef4444;border-radius:50%;
+  animation:pulse 2s infinite;display:inline-block}
+@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.7;transform:scale(1.3)}}
+
+@media(max-width:640px){
+  .letter-bead{width:34px;height:34px;font-size:.95rem}
+  .bracelet-preview{padding:14px 22px;gap:4px}
+  .admin-sidebar{width:220px}
+  .admin-main{padding:16px}
+}
+@media(max-width:480px){
+  .admin-panel{flex-direction:column}
+  .admin-sidebar{width:100%;max-height:56px;flex-direction:row;padding:8px;overflow-x:auto;overflow-y:hidden}
+  .admin-sidebar .admin-brand{display:none}
+  .admin-nav-item{padding:8px 12px;font-size:.75rem;min-width:fit-content}
+}
+</style>
+</head>
+<body>
+
+<div class="blob blob1"></div>
+<div class="blob blob2"></div>
+<div class="blob blob3"></div>
+
+<div class="cart-overlay" id="cartOverlay" onclick="toggleCart()"></div>
+
+<div class="admin-panel" id="adminPanel">
+  <div class="flex h-full">
+
+    <div class="admin-sidebar">
+      <div class="admin-brand mb-6 px-2">
+        <div class="shimmer-text display-font text-2xl font-semibold italic">Lumière</div>
+        <div class="text-xs text-purple-400 mt-1">لوحة التحكم</div>
+      </div>
+
+      <button class="admin-nav-item active" onclick="adminTab('dashboard')" id="tab-dashboard">
+        <span>📊</span> الإحصائيات
+      </button>
+      <button class="admin-nav-item" onclick="adminTab('orders')" id="tab-orders">
+        <span>📦</span> الطلبات
+        <span class="notif-dot ml-auto" id="newOrderDot" style="display:none"></span>
+      </button>
+      <button class="admin-nav-item" onclick="adminTab('products')" id="tab-products">
+        <span>💎</span> المنتجات
+      </button>
+      <button class="admin-nav-item" onclick="adminTab('customers')" id="tab-customers">
+        <span>👥</span> العملاء
+      </button>
+      <button class="admin-nav-item" onclick="adminTab('analytics')" id="tab-analytics">
+        <span>📈</span> التحليلات
+      </button>
+      <button class="admin-nav-item" onclick="adminTab('settings')" id="tab-settings">
+        <span>⚙️</span> الإعدادات
+      </button>
+
+      <div class="mt-auto pt-4 border-t border-purple-900/40">
+        <div class="text-xs text-white/30 px-2 mb-3">مسجّل كـ Admin</div>
+        <button class="admin-nav-item text-red-400" onclick="closeAdminPanel()">
+          <span>✕</span> إغلاق اللوحة
+        </button>
+      </div>
+    </div>
+
+    <div class="admin-main flex-1">
+
+      <div id="admin-dashboard" class="admin-section">
+        <h1 class="text-white text-3xl font-light mb-2 display-font italic">مرحباً، Karim 👑</h1>
+        <p class="text-white/40 text-sm mb-8">هذه نظرة عامة على متجرك اليوم</p>
+
+        <div class="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-8" id="statsCards">
+          <div class="admin-stat-card">
+            <div class="text-white/40 text-xs mb-2">إجمالي الطلبات</div>
+            <div class="text-white text-3xl font-light display-font" id="statTotal">—</div>
+            <div class="text-purple-400 text-xs mt-1">📦 كل الوقت</div>
+          </div>
+          <div class="admin-stat-card">
+            <div class="text-white/40 text-xs mb-2">الإيرادات (دج)</div>
+            <div class="text-white text-3xl font-light display-font" id="statRevenue">—</div>
+            <div class="text-green-400 text-xs mt-1">💰 إجمالي</div>
+          </div>
+          <div class="admin-stat-card">
+            <div class="text-white/40 text-xs mb-2">طلبات معلّقة</div>
+            <div class="text-white text-3xl font-light display-font" id="statPending">—</div>
+            <div class="text-yellow-400 text-xs mt-1">⏳ تحتاج معالجة</div>
+          </div>
+          <div class="admin-stat-card">
+            <div class="text-white/40 text-xs mb-2">مكتملة</div>
+            <div class="text-white text-3xl font-light display-font" id="statCompleted">—</div>
+            <div class="text-green-400 text-xs mt-1">✅ تم التسليم</div>
+          </div>
+        </div>
+
+        <div class="mb-6">
+          <div class="flex items-center justify-between mb-4">
+            <h2 class="text-white text-xl font-medium">آخر الطلبات</h2>
+            <button class="admin-btn-sm" onclick="adminTab('orders')">عرض الكل ←</button>
+          </div>
+          <div id="recentOrdersList" class="space-y-3">
+            <div class="text-white/30 text-sm">جارٍ التحميل...</div>
+          </div>
+        </div>
+
+        <div class="admin-stat-card">
+          <h3 class="text-white/70 text-sm mb-4">توزيع المبيعات حسب النوع</h3>
+          <div id="salesBreakdown" class="space-y-3">
+            <div class="text-white/30 text-xs">جارٍ حساب البيانات...</div>
+          </div>
+        </div>
+      </div>
+
+      <div id="admin-orders" class="admin-section" style="display:none">
+        <div class="flex flex-wrap items-center justify-between gap-4 mb-6">
+          <h1 class="text-white text-3xl font-light display-font italic">إدارة الطلبات</h1>
+          <div class="flex gap-3 flex-wrap">
+            <input class="search-bar w-48" id="orderSearch" placeholder="🔍 بحث باسم أو هاتف..." oninput="filterOrders()"/>
+            <select class="search-bar" id="statusFilter" onchange="filterOrders()">
+              <option value="">كل الحالات</option>
+              <option value="pending">معلّق</option>
+              <option value="processing">قيد المعالجة</option>
+              <option value="completed">مكتمل</option>
+              <option value="cancelled">ملغى</option>
+            </select>
+          </div>
+        </div>
+        <div class="overflow-x-auto rounded-2xl" style="background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.07)">
+          <table class="admin-table">
+            <thead>
+              <tr>
+                <th>رقم</th><th>العميل</th><th>الهاتف</th><th>المنتج</th>
+                <th>المبلغ</th><th>الحالة</th><th>التاريخ</th><th>إجراءات</th>
+              </tr>
+            </thead>
+            <tbody id="ordersTableBody">
+              <tr><td colspan="8" class="text-center py-8 text-white/30">جارٍ التحميل...</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="flex justify-between items-center mt-4 text-white/40 text-xs">
+          <span id="ordersCount">0 طلب</span>
+          <span>تحديث تلقائي مباشر 🟢</span>
+        </div>
+      </div>
+
+      <div id="admin-products" class="admin-section" style="display:none">
+        <div class="flex items-center justify-between mb-6">
+          <h1 class="text-white text-3xl font-light display-font italic">إدارة المنتجات</h1>
+          <button class="admin-btn" onclick="openProductForm()">+ إضافة منتج</button>
+        </div>
+
+        <div id="productForm" class="admin-stat-card mb-6" style="display:none">
+          <h3 class="text-white/80 text-base font-medium mb-4" id="productFormTitle">إضافة منتج جديد</h3>
+          <div class="grid sm:grid-cols-2 gap-4">
+            <div>
+              <label class="text-white/50 text-xs block mb-1">اسم المنتج</label>
+              <input class="admin-input" id="pName" placeholder="SARA"/>
+            </div>
+            <div>
+              <label class="text-white/50 text-xs block mb-1">السعر (دج)</label>
+              <input class="admin-input" type="number" id="pPrice" placeholder="1500"/>
+            </div>
+            <div>
+              <label class="text-white/50 text-xs block mb-1">نوع الخيط</label>
+              <select class="admin-input" id="pMaterial">
+                <option value="thread">خيط عادي</option>
+                <option value="nylon">خيط صنارة</option>
+              </select>
+            </div>
+            <div>
+              <label class="text-white/50 text-xs block mb-1">اللون</label>
+              <input class="admin-input" id="pColor" placeholder="Rose Pink"/>
+            </div>
+            <div>
+              <label class="text-white/50 text-xs block mb-1">كود اللون</label>
+              <input class="admin-input" id="pColorHex" placeholder="#e07ba0"/>
+            </div>
+            <div>
+              <label class="text-white/50 text-xs block mb-1">التقييم (1-5)</label>
+              <input class="admin-input" type="number" id="pRating" min="1" max="5" placeholder="5"/>
+            </div>
+            <div class="sm:col-span-2">
+              <label class="text-white/50 text-xs block mb-1">الوصف</label>
+              <input class="admin-input" id="pDesc" placeholder="وصف المنتج..."/>
+            </div>
+          </div>
+          <div class="flex gap-3 mt-4">
+            <button class="admin-btn" onclick="submitProductForm()">💾 حفظ</button>
+            <button class="admin-btn-sm" onclick="closeProductForm()">إلغاء</button>
+          </div>
+          <input type="hidden" id="pEditId"/>
+        </div>
+
+        <div id="productsGrid" class="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          <div class="text-white/30 text-sm">جارٍ التحميل...</div>
+        </div>
+      </div>
+
+      <div id="admin-customers" class="admin-section" style="display:none">
+        <h1 class="text-white text-3xl font-light display-font italic mb-6">بيانات العملاء</h1>
+        <div class="admin-stat-card">
+          <p class="text-white/40 text-sm mb-6">قائمة العملاء المستخرجة من الطلبات</p>
+          <div id="customersList" class="space-y-3">
+            <div class="text-white/30 text-sm">جارٍ التحميل...</div>
+          </div>
+        </div>
+      </div>
+
+      <div id="admin-analytics" class="admin-section" style="display:none">
+        <h1 class="text-white text-3xl font-light display-font italic mb-6">التحليلات</h1>
+        <div class="grid sm:grid-cols-2 gap-6">
+          <div class="admin-stat-card">
+            <h3 class="text-white/70 text-sm mb-4">📊 المنتجات الأكثر مبيعاً</h3>
+            <div id="topProducts" class="space-y-3"></div>
+          </div>
+          <div class="admin-stat-card">
+            <h3 class="text-white/70 text-sm mb-4">🎨 الألوان الأكثر طلباً</h3>
+            <div id="topColors" class="space-y-3"></div>
+          </div>
+          <div class="admin-stat-card">
+            <h3 class="text-white/70 text-sm mb-4">🪢 المواد المفضّلة</h3>
+            <div id="materialStats" class="space-y-3"></div>
+          </div>
+          <div class="admin-stat-card">
+            <h3 class="text-white/70 text-sm mb-4">💰 متوسط قيمة الطلب</h3>
+            <div id="avgOrder" class="text-5xl text-white font-light display-font mt-4">—</div>
+            <div class="text-white/30 text-xs mt-2">دينار جزائري</div>
+          </div>
+        </div>
+      </div>
+
+      <div id="admin-settings" class="admin-section" style="display:none">
+        <h1 class="text-white text-3xl font-light display-font italic mb-6">إعدادات المتجر</h1>
+        <div class="grid sm:grid-cols-2 gap-6">
+          <div class="admin-stat-card">
+            <h3 class="text-white/70 text-sm mb-4">💰 إعدادات الأسعار</h3>
+            <div class="space-y-4">
+              <div>
+                <label class="text-white/50 text-xs block mb-1">السعر الأساسي (دج)</label>
+                <input class="admin-input" id="settBasePrice" value="1200"/>
+              </div>
+              <div>
+                <label class="text-white/50 text-xs block mb-1">سعر ترقية صنارة (دج)</label>
+                <input class="admin-input" id="settNylonUpgrade" value="500"/>
+              </div>
+              <div>
+                <label class="text-white/50 text-xs block mb-1">سعر الحرف الواحد (دج)</label>
+                <input class="admin-input" id="settPerLetter" value="50"/>
+              </div>
+              <button class="admin-btn w-full" onclick="savePricingSettings()">💾 حفظ الأسعار</button>
+            </div>
+          </div>
+          <div class="admin-stat-card">
+            <h3 class="text-white/70 text-sm mb-4">📱 معلومات التواصل</h3>
+            <div class="space-y-4">
+              <div>
+                <label class="text-white/50 text-xs block mb-1">رقم واتساب</label>
+                <input class="admin-input" id="settWhatsapp" placeholder="+213..."/>
+              </div>
+              <div>
+                <label class="text-white/50 text-xs block mb-1">رابط إنستغرام</label>
+                <input class="admin-input" id="settInsta" placeholder="@username"/>
+              </div>
+              <div>
+                <label class="text-white/50 text-xs block mb-1">رابط تيك توك</label>
+                <input class="admin-input" id="settTiktok" placeholder="@username"/>
+              </div>
+              <button class="admin-btn w-full" onclick="saveContactSettings()">💾 حفظ</button>
+            </div>
+          </div>
+          <div class="admin-stat-card sm:col-span-2">
+            <h3 class="text-white/70 text-sm mb-4">🔑 معلومات المدير</h3>
+            <div class="flex items-center gap-4">
+              <div class="w-14 h-14 rounded-full overflow-hidden" style="background:linear-gradient(135deg,#7c3aed,#a78bca)">
+                <img id="adminAvatar" src="" class="w-full h-full object-cover" onerror="this.style.display='none'"/>
+              </div>
+              <div>
+                <div class="text-white font-medium" id="adminName">attouabdelkarim2@gmail.com</div>
+                <div class="text-purple-400 text-xs mt-1">👑 مدير المتجر</div>
+                <div class="text-white/30 text-xs mt-1">وصول كامل · Full Access</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </div></div></div><div class="cart-panel" id="cartPanel">
+  <div class="p-6 border-b border-white/30 flex items-center justify-between">
+    <h3 class="display-font text-2xl font-semibold">السلة 🛍️</h3>
+    <button onclick="toggleCart()" class="btn-ghost px-4 py-2 text-sm">إغلاق ✕</button>
+  </div>
+  <div class="flex-1 overflow-y-auto p-6" id="cartItems">
+    <div class="text-center py-12 opacity-50">
+      <div class="text-4xl mb-3">🛍️</div>
+      <p class="text-sm">السلة فارغة</p>
+    </div>
+  </div>
+  <div class="p-6 border-t border-white/30">
+    <div class="flex justify-between items-center mb-4">
+      <span class="font-medium">المجموع</span>
+      <span class="price-tag text-xl" id="cartTotal">0 دج</span>
+    </div>
+    <button class="btn-primary w-full py-3 text-base" onclick="scrollToCheckout()">
+      إتمام الطلب ←
+    </button>
+  </div>
+</div>
+
+<div class="mobile-menu" id="mobileMenu">
+  <button onclick="toggleMobileMenu()" class="absolute top-5 right-5 btn-ghost px-4 py-2">✕</button>
+  <a href="#customize" onclick="toggleMobileMenu()">تخصيص</a>
+  <a href="#gallery" onclick="toggleMobileMenu()">المنتجات</a>
+  <a href="#order" onclick="toggleMobileMenu()">اطلب الآن</a>
+</div>
+
+<nav class="z-50">
+  <div class="max-w-6xl mx-auto px-5 h-16 flex items-center justify-between">
+    <a href="#" class="display-font text-2xl font-semibold italic shimmer-text">Lumière</a>
+    <div class="nav-links hidden md:flex items-center gap-8">
+      <a href="#customize">تخصيص</a>
+      <a href="#gallery">المنتجات</a>
+      <a href="#order">اطلب الآن</a>
+    </div>
+    <div class="flex items-center gap-2">
+      <button id="adminNavBtn" onclick="openAdminPanel()"
+        class="hidden btn-ghost px-3 py-2 text-sm items-center gap-1"
+        style="display:none;color:#7c3aed;border-color:rgba(124,58,237,.3)">
+        👑 لوحة التحكم
+      </button>
+      <button id="authBtn" onclick="handleAuth()" class="btn-ghost px-4 py-2 text-sm">
+        🔐 تسجيل الدخول
+      </button>
+      <button onclick="toggleCart()" class="relative btn-ghost px-4 py-2 text-sm font-medium">
+        🛍️
+        <span class="cart-badge" id="cartBadge" style="display:none">0</span>
+      </button>
+      <button class="md:hidden btn-ghost px-3 py-2" onclick="toggleMobileMenu()">☰</button>
+    </div>
+  </div>
+</nav>
+
+<section class="hero-section" id="home">
+  <div class="relative z-10 w-full max-w-5xl mx-auto px-4">
+    <div class="glass p-10 md:p-16 text-center relative overflow-hidden">
+      <div class="sparkle" style="top:12%;left:8%;animation-delay:0s">✦</div>
+      <div class="sparkle" style="top:20%;right:10%;animation-delay:-1s">✧</div>
+      <div class="sparkle" style="bottom:15%;left:15%;animation-delay:-2s">✦</div>
+      <div class="sparkle" style="bottom:20%;right:8%;animation-delay:-.5s">✧</div>
+
+      <div class="section-tag mx-auto mb-6">✦ صُنع بحب يدويًا</div>
+      <h1 class="display-font text-5xl md:text-7xl font-light italic text-center mb-6 leading-tight">
+        ارتدِ<br/><span class="shimmer-text font-semibold not-italic">قصّتك</span>
+      </h1>
+      <p class="text-lg md:text-xl text-center max-w-xl mx-auto mb-3 font-light" style="color:rgba(61,44,62,.75);line-height:1.75">
+        أساور بأسماء مخصصة مصنوعة يدويًا بخيوط فاخرة وخيط صنارة شفاف — اسمك، ألوانك، ذوقك.
+      </p>
+      <p class="text-sm text-center mb-10 opacity-60">خيط عادي · خيط صنارة · تصميم مخصص</p>
+
+      <div class="bracelet-preview mx-auto mb-10 max-w-sm">
+        <div class="letter-bead" style="background:linear-gradient(135deg,#e07ba0,#c45e88)">L</div>
+        <div class="spacer-bead"></div>
+        <div class="letter-bead" style="background:linear-gradient(135deg,#a78bca,#8b6cb5)">U</div>
+        <div class="spacer-bead"></div>
+        <div class="letter-bead" style="background:linear-gradient(135deg,#7bb5e0,#5a96c9)">M</div>
+        <div class="spacer-bead"></div>
+        <div class="letter-bead" style="background:linear-gradient(135deg,#e0a77b,#c9865a)">I</div>
+        <div class="spacer-bead"></div>
+        <div class="letter-bead" style="background:linear-gradient(135deg,#7be0a7,#5ac986)">È</div>
+        <div class="spacer-bead"></div>
+        <div class="letter-bead" style="background:linear-gradient(135deg,#e07ba0,#c45e88)">R</div>
+        <div class="spacer-bead"></div>
+        <div class="letter-bead" style="background:linear-gradient(135deg,#a78bca,#8b6cb5)">E</div>
+      </div>
+
+      <div class="flex flex-col sm:flex-row gap-4 justify-center">
+        <a href="#customize" class="btn-primary px-10 py-4 text-base">✦ صمّم أسوارتك</a>
+        <a href="#gallery" class="btn-ghost px-8 py-4 text-base">تصفّح التصاميم</a>
+      </div>
+
+      <div class="flex flex-wrap justify-center gap-8 mt-12 pt-8 border-t border-white/30">
+        <div class="text-center">
+          <div class="display-font text-3xl font-semibold shimmer-text">500+</div>
+          <div class="text-xs opacity-60 mt-1">عميل سعيد</div>
+        </div>
+        <div class="text-center">
+          <div class="display-font text-3xl font-semibold shimmer-text">20+</div>
+          <div class="text-xs opacity-60 mt-1">لون متاح</div>
+        </div>
+        <div class="text-center">
+          <div class="display-font text-3xl font-semibold shimmer-text">100%</div>
+          <div class="text-xs opacity-60 mt-1">صناعة يدوية</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="py-20 px-4 relative z-10" id="customize">
+  <div class="max-w-5xl mx-auto">
+    <div class="text-center mb-12 reveal">
+      <div class="section-tag mx-auto">✦ معاينة مباشرة</div>
+      <h2 class="display-font text-4xl md:text-5xl font-light italic mb-4">صمّم أسوارتك</h2>
+      <p class="text-base opacity-60 max-w-md mx-auto">اختر المادة، الألوان، اكتب اسمك وشاهد النتيجة فورًا</p>
+    </div>
+
+    <div class="grid md:grid-cols-2 gap-6">
+      <div class="glass p-6 md:p-8 flex flex-col gap-7 reveal">
+
+        <div>
+          <label class="block text-sm font-medium mb-3 opacity-75">نوع الخيط</label>
+          <div class="material-toggle">
+            <button class="material-btn active" id="matThread" onclick="setMaterial('thread')">
+              🪢 خيط عادي<span class="block text-xs opacity-70 mt-0.5">Premium Thread</span>
+            </button>
+            <button class="material-btn" id="matNylon" onclick="setMaterial('nylon')">
+              💎 خيط صنارة<span class="block text-xs opacity-70 mt-0.5">Fishing Line</span>
+            </button>
+          </div>
+          <p class="text-xs opacity-50 mt-2 pl-1" id="materialDesc">خيط ناعم وملوّن — مظهر كلاسيكي جميل.</p>
+        </div>
+
+        <div>
+          <label class="block text-sm font-medium mb-3 opacity-75">لون الخرز</label>
+          <div class="grid grid-cols-8 gap-2" id="colorGrid"></div>
+        </div>
+
+        <div>
+          <label class="block text-sm font-medium mb-3 opacity-75">اسمك <span class="opacity-50">(10 أحرف كحد أقصى)</span></label>
+          <input type="text" class="glass-input text-lg tracking-widest text-center"
+            id="nameInput" maxlength="10" placeholder="مثال: SARA" oninput="updatePreview()"/>
+          <div class="flex justify-between text-xs opacity-40 mt-1.5 px-1">
+            <span>يُنصح بالأحرف اللاتينية</span>
+            <span id="charCount">0 / 10</span>
+          </div>
+        </div>
+
+        <div class="flex gap-3">
+          <button class="wish-btn" id="wishBtn" onclick="toggleWish()" title="إضافة للمفضلة">🤍</button>
+          <button class="btn-ghost flex-1 py-2 text-sm" onclick="shareDesign()">📤 مشاركة التصميم</button>
+        </div>
+
+        <div class="glass-sm p-4">
+          <div class="flex justify-between text-sm mb-2">
+            <span class="opacity-70">السعر الأساسي</span>
+            <span id="basePrice">1200 دج</span>
+          </div>
+          <div class="flex justify-between text-sm mb-2">
+            <span class="opacity-70">ترقية الخيط</span>
+            <span id="materialUpgrade">+0 دج</span>
+          </div>
+          <div class="flex justify-between text-sm mb-2">
+            <span class="opacity-70">الأحرف (×<span id="letterCount">0</span>)</span>
+            <span id="letterPrice">+0 دج</span>
+          </div>
+          <div class="border-t border-white/30 pt-3 mt-2 flex justify-between items-center">
+            <span class="font-semibold">المجموع</span>
+            <span class="price-tag text-2xl" id="totalPrice">1200 دج</span>
+          </div>
+        </div>
+
+        <button class="btn-primary py-3.5 text-base w-full" onclick="addCustomToCart()">
+          أضف للسلة — <span id="addBtnPrice">1200 دج</span>
+        </button>
+      </div>
+
+      <div class="flex flex-col gap-5 reveal">
+        <div class="glass p-6 md:p-8 flex flex-col items-center justify-center flex-1 min-h-56 relative">
+          <div class="section-tag mb-6 text-xs">معاينة مباشرة</div>
+
+          <div class="flex items-center w-full mb-6 px-2">
+            <div class="w-4 h-4 rounded-full" style="background:rgba(200,170,210,.7)"></div>
+            <div class="thread-line" id="threadLine1" style="background:linear-gradient(90deg,#e07ba0,#a78bca)"></div>
+            <div class="w-4 h-4 rounded-full" style="background:rgba(200,170,210,.7)"></div>
+            <div class="thread-line" id="threadLine2" style="background:linear-gradient(90deg,#a78bca,#7bb5e0)"></div>
+            <div class="w-4 h-4 rounded-full" style="background:rgba(200,170,210,.7)"></div>
+          </div>
+
+          <div class="bracelet-preview w-full" id="beadPreview">
+            <p class="text-sm opacity-40 italic">اكتب اسمك أعلاه →</p>
+          </div>
+
+          <div class="mt-5 glass-sm px-4 py-2 text-xs text-center flex items-center gap-2">
+            <span id="matIcon">🪢</span>
+            <span id="matLabel">أسوارة بخيط عادي</span>
+          </div>
+        </div>
+
+        <div class="glass-sm p-5 flex items-center gap-4">
+          <div class="w-12 h-12 rounded-full flex-shrink-0 transition-all duration-500"
+            id="colorPreviewCircle" style="background:linear-gradient(135deg,#e07ba0,#c45e88);box-shadow:0 4px 14px rgba(224,123,160,.4)"></div>
+          <div>
+            <div class="font-medium text-sm" id="colorPreviewName">Rose Pink</div>
+            <div class="text-xs opacity-55 mt-1">اللون المختار</div>
+          </div>
+        </div>
+
+        <div class="glass-sm p-5">
+          <h4 class="text-sm font-medium mb-3 opacity-75">أضف تقييمك</h4>
+          <div class="flex gap-1 mb-3" id="starInput">
+            <span class="star-input" data-v="1" onclick="setRating(1)">★</span>
+            <span class="star-input" data-v="2" onclick="setRating(2)">★</span>
+            <span class="star-input" data-v="3" onclick="setRating(3)">★</span>
+            <span class="star-input" data-v="4" onclick="setRating(4)">★</span>
+            <span class="star-input" data-v="5" onclick="setRating(5)">★</span>
+          </div>
+          <input class="glass-input text-sm" id="reviewText" placeholder="شاركينا رأيك بالمنتج..."/>
+          <button class="btn-primary px-6 py-2 text-sm mt-3 w-full" onclick="submitReview()">إرسال التقييم</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="py-20 px-4 relative z-10" id="gallery">
+  <div class="max-w-6xl mx-auto">
+    <div class="text-center mb-8 reveal">
+      <div class="section-tag mx-auto">✦ تصاميم جاهزة</div>
+      <h2 class="display-font text-4xl md:text-5xl font-light italic mb-4">الأكثر طلباً</h2>
+      <p class="text-base opacity-60 max-w-md mx-auto">تصاميم جاهزة ومُعدّة مسبقاً للأسماء الأكثر شعبية</p>
+    </div>
+
+    <div class="flex flex-wrap gap-2 justify-center mb-8 reveal">
+      <button class="tab-pill active" onclick="filterGallery('all', this)">الكل</button>
+      <button class="tab-pill" onclick="filterGallery('thread', this)">🪢 خيط عادي</button>
+      <button class="tab-pill" onclick="filterGallery('nylon', this)">💎 خيط صنارة</button>
+    </div>
+
+    <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-6" id="productGrid"></div>
+  </div>
+</section>
+
+<section class="py-20 px-4 relative z-10" id="order">
+  <div class="max-w-3xl mx-auto">
+    <div class="text-center mb-12 reveal">
+      <div class="section-tag mx-auto">✦ إتمام الطلب</div>
+      <h2 class="display-font text-4xl md:text-5xl font-light italic mb-4">أكمل طلبك</h2>
+      <p class="text-base opacity-60">الدفع عند الاستلام · Cash on Delivery</p>
+    </div>
+
+    <div class="glass p-8 md:p-12 reveal" id="orderForm">
+      <div class="glass-sm p-5 mb-8" id="orderSummaryBox">
+        <h4 class="font-semibold mb-3 text-sm opacity-75 uppercase tracking-wide">ملخص الطلب</h4>
+        <div id="orderSummaryLines"><p class="text-sm opacity-50 italic">لا يوجد عناصر بعد.</p></div>
+        <div class="border-t border-white/30 pt-3 mt-3 flex justify-between">
+          <span class="font-medium">المجموع</span>
+          <span class="price-tag text-xl" id="orderTotal">0 دج</span>
+        </div>
+      </div>
+
+      <div class="flex flex-col gap-5" id="orderFields">
+        <div class="grid sm:grid-cols-2 gap-5">
+          <div>
+            <label class="block text-sm font-medium mb-2 opacity-75">الاسم الكامل</label>
+            <input type="text" class="glass-input" id="custName" placeholder="اسمك الكامل"/>
+          </div>
+          <div>
+            <label class="block text-sm font-medium mb-2 opacity-75">رقم الهاتف</label>
+            <input type="tel" class="glass-input" id="custPhone" placeholder="05X XXX XXXX"/>
+          </div>
+        </div>
+        <div>
+          <label class="block text-sm font-medium mb-2 opacity-75">عنوان التوصيل</label>
+          <textarea class="glass-input resize-none" id="custAddress" rows="3" placeholder="الولاية، البلدية، الحي..."></textarea>
+        </div>
+        <div>
+          <label class="block text-sm font-medium mb-2 opacity-75">ملاحظات إضافية <span class="opacity-50">(اختياري)</span></label>
+          <input type="text" class="glass-input" id="custNotes" placeholder="أي طلبات خاصة؟"/>
+        </div>
+        <button class="btn-primary py-4 text-base w-full mt-2" onclick="submitOrder()">
+          ✦ تأكيد الطلب — دفع عند الاستلام
+        </button>
+        <p class="text-center text-xs opacity-50">سنتواصل معك عبر واتساب لتأكيد الطلب والتوصيل</p>
+      </div>
+
+      <div id="successMsg" style="display:none" class="text-center py-8">
+        <div class="text-6xl mb-4">🎀</div>
+        <h3 class="display-font text-3xl font-semibold italic mb-3">تم استلام طلبك!</h3>
+        <p class="opacity-70 text-sm mb-2">شكراً جزيلاً! جاري تحويلك لواتساب لتأكيد الطلب.</p>
+        <p class="opacity-40 text-xs" id="orderIdDisplay"></p>
+        <button class="btn-primary px-8 py-3 mt-6 text-sm" onclick="resetOrder()">طلب جديد</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<footer class="relative z-10 py-16 px-4 mt-8">
+  <div class="max-w-4xl mx-auto glass p-10 text-center">
+    <div class="display-font text-3xl font-semibold italic shimmer-text mb-2">Lumière Bracelets</div>
+    <p class="text-sm opacity-55 mb-8">أساور مخصصة · صُنعت بخيط وحب</p>
+    <div class="flex justify-center gap-4 mb-8 flex-wrap">
+      <a href="#" class="glass-sm px-5 py-2.5 flex items-center gap-2 text-sm font-medium" style="text-decoration:none;color:var(--text)">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="2" width="20" height="20" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r="1" fill="currentColor" stroke="none"/></svg>
+        إنستغرام
+      </a>
+      <a href="#" class="glass-sm px-5 py-2.5 flex items-center gap-2 text-sm font-medium" style="text-decoration:none;color:var(--text)">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M.057 24l1.687-6.163c-1.041-1.804-1.588-3.849-1.587-5.946.003-6.556 5.338-11.891 11.893-11.891 3.181.001 6.167 1.24 8.413 3.488 2.245 2.248 3.481 5.236 3.48 8.414-.003 6.557-5.338 11.892-11.893 11.892-1.99-.001-3.951-.5-5.688-1.448l-6.305 1.654zm6.597-3.807c1.676.995 3.276 1.591 5.392 1.592 5.448 0 9.886-4.434 9.889-9.885.002-5.462-4.415-9.89-9.881-9.892-5.452 0-9.887 4.434-9.889 9.884-.001 2.225.651 3.891 1.746 5.634l-.999 3.648 3.742-.981zm11.387-5.464c-.074-.124-.272-.198-.57-.347-.297-.149-1.758-.868-2.031-.967-.272-.099-.47-.149-.669.149-.198.297-.768.967-.941 1.165-.173.198-.347.223-.644.074-.297-.149-1.255-.462-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.297-.347.446-.521.151-.172.2-.296.3-.495.099-.198.05-.372-.025-.521-.075-.148-.669-1.611-.916-2.206-.242-.579-.487-.501-.669-.51l-.57-.01c-.198 0-.52.074-.792.372s-1.04 1.016-1.04 2.479 1.065 2.876 1.213 3.074c.149.198 2.095 3.2 5.076 4.487.709.306 1.263.489 1.694.626.712.226 1.36.194 1.872.118.571-.085 1.758-.719 2.006-1.413.248-.695.248-1.29.173-1.414z"/></svg>
+        واتساب
+      </a>
+      <a href="#" class="glass-sm px-5 py-2.5 flex items-center gap-2 text-sm font-medium" style="text-decoration:none;color:var(--text)">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M19.59 6.69a4.83 4.83 0 0 1-3.77-4.25V2h-3.45v13.67a2.89 2.89 0 0 1-2.88 2.5 2.89 2.89 0 0 1-2.89-2.89 2.89 2.89 0 0 1 2.89-2.89c.28 0 .54.04.79.1V9.01a6.33 6.33 0 0 0-.79-.05 6.34 6.34 0 0 0-6.34 6.34 6.34 6.34 0 0 0 6.34 6.34 6.34 6.34 0 0 0 6.33-6.34V8.69a8.27 8.27 0 0 0 4.84 1.55V6.79a4.85 4.85 0 0 1-1.07-.1z"/></svg>
+        تيك توك
+      </a>
+    </div>
+    <p class="text-xs opacity-40">© 2026 Lumière Bracelets · جميع الحقوق محفوظة · صُنع بحب 🌸</p>
+  </div>
+</footer>
+
+<script>
+// ── PRICING (dynamic from admin settings) ──
+let PRICING = { base: 1200, nylonUpgrade: 500, perLetter: 50 };
+
+const COLORS = [
+  { name:'Rose Pink', hex:'#e07ba0', grad:'linear-gradient(135deg,#e07ba0,#c45e88)' },
+  { name:'Lilac',     hex:'#a78bca', grad:'linear-gradient(135deg,#a78bca,#8b6cb5)' },
+  { name:'Sky Blue',  hex:'#7bb5e0', grad:'linear-gradient(135deg,#7bb5e0,#5a96c9)' },
+  { name:'Mint',      hex:'#7be0a7', grad:'linear-gradient(135deg,#7be0a7,#5ac986)' },
+  { name:'Peach',     hex:'#e0a77b', grad:'linear-gradient(135deg,#e0a77b,#c9865a)' },
+  { name:'Coral',     hex:'#e07b7b', grad:'linear-gradient(135deg,#e07b7b,#c45e5e)' },
+  { name:'Lavender',  hex:'#c4b5fd', grad:'linear-gradient(135deg,#c4b5fd,#a78bca)' },
+  { name:'Turquoise', hex:'#5eead4', grad:'linear-gradient(135deg,#5eead4,#2dd4bf)' },
+  { name:'Bubblegum', hex:'#f9a8d4', grad:'linear-gradient(135deg,#f9a8d4,#e07ba0)' },
+  { name:'Lemon',     hex:'#fde68a', grad:'linear-gradient(135deg,#fde68a,#f59e0b)' },
+  { name:'Sage',      hex:'#86efac', grad:'linear-gradient(135deg,#86efac,#4ade80)' },
+  { name:'Baby Blue', hex:'#bae6fd', grad:'linear-gradient(135deg,#bae6fd,#38bdf8)' },
+  { name:'Dusty Rose',hex:'#fda4af', grad:'linear-gradient(135deg,#fda4af,#fb7185)' },
+  { name:'Periwinkle',hex:'#818cf8', grad:'linear-gradient(135deg,#818cf8,#6366f1)' },
+  { name:'Gold',      hex:'#d97706', grad:'linear-gradient(135deg,#fcd34d,#d97706)' },
+  { name:'White',     hex:'#f1f5f9', grad:'linear-gradient(135deg,#f1f5f9,#cbd5e1)' },
+  { name:'Navy',      hex:'#1e3a5f', grad:'linear-gradient(135deg,#3b6eba,#1e3a5f)' },
+  { name:'Hot Pink',  hex:'#ec4899', grad:'linear-gradient(135deg,#f472b6,#ec4899)' },
+  { name:'Forest',    hex:'#166534', grad:'linear-gradient(135deg,#4ade80,#166534)' },
+  { name:'Crimson',   hex:'#dc2626', grad:'linear-gradient(135deg,#f87171,#dc2626)' },
+];
+
+const LOCAL_PRODUCTS = [
+  { id:1, name:'SARA', color:COLORS[0], material:'thread', price:1200, rating:5, reviews:28, desc:'خيط وردي جميل — تصميم كلاسيكي رائع.' },
+  { id:2, name:'MAYA', color:COLORS[1], material:'nylon',  price:1700, rating:5, reviews:19, desc:'خيط صنارة شفاف مع خرز بنفسجي — أنيق وعصري.' },
+  { id:3, name:'NOUR', color:COLORS[2], material:'thread', price:1200, rating:4, reviews:14, desc:'خرز أزرق سماوي على خيط ناعم — هادئ وجميل.' },
+  { id:4, name:'LINA', color:COLORS[7], material:'nylon',  price:1700, rating:5, reviews:33, desc:'تركواز على خيط شفاف — كأنه فيروز البحر.' },
+  { id:5, name:'HANA', color:COLORS[8], material:'thread', price:1200, rating:4, reviews:11, desc:'وردي فاتح — هدية مثالية لمن تحبين.' },
+  { id:6, name:'JANA', color:COLORS[13],material:'nylon',  price:1700, rating:5, reviews:22, desc:'خرز أرجواني على خيط شفاف — فخامة خالصة.' },
+];
+
+let state = {
+  material: 'thread',
+  color: COLORS[0],
+  name: '',
+  cart: [],
+  wishlist: new Set(),
+  rating: 0,
+  galleryFilter: 'all',
+  allOrders: [],
+};
+
+let unsubOrders = null;
+let unsubProducts = null;
+window._adminOpen = false;
+
+// ══ INIT ══
+function init() {
+  buildColorGrid();
+  buildProductGrid();
+  updatePreview();
+  setupScrollReveal();
+  loadPricingFromStorage();
+  loadCartFromStorage(); // تحميل السلة من المتصفح
+}
+
+// ══ PRICING ══
+function loadPricingFromStorage() {
+  const saved = localStorage.getItem('lumiere_pricing');
+  if (saved) { try { PRICING = { ...PRICING, ...JSON.parse(saved) }; } catch(e) {} }
+}
+
+// ══ CART STORAGE ══
+function saveCartToStorage() {
+  localStorage.setItem('lumiere_cart', JSON.stringify(state.cart));
+}
+
+function loadCartFromStorage() {
+  const saved = localStorage.getItem('lumiere_cart');
+  if (saved) {
+    try {
+      state.cart = JSON.parse(saved);
+      refreshCart();
+    } catch (e) {
+      console.error('فشل استرجاع السلة', e);
+    }
+  }
+}
+
+// ══ COLOR GRID ══
+function buildColorGrid() {
+  document.getElementById('colorGrid').innerHTML = COLORS.map((c,i) =>
+    `<div class="color-swatch ${i===0?'selected':''}" style="background:${c.grad}" title="${c.name}" onclick="selectColor(${i})"></div>`
+  ).join('');
+}
+
+function selectColor(i) {
+  state.color = COLORS[i];
+  document.querySelectorAll('.color-swatch').forEach((el,j) => el.classList.toggle('selected', i===j));
+  document.getElementById('colorPreviewCircle').style.cssText = `background:${state.color.grad};box-shadow:0 4px 14px ${state.color.hex}66`;
+  document.getElementById('colorPreviewName').textContent = state.color.name;
+  updatePreview();
+}
+
+// ══ MATERIAL ══
+function setMaterial(mat) {
+  state.material = mat;
+  document.getElementById('matThread').classList.toggle('active', mat==='thread');
+  document.getElementById('matNylon').classList.toggle('active', mat==='nylon');
+  document.getElementById('materialDesc').textContent = mat==='thread'
+    ? 'خيط ناعم وملوّن — مظهر كلاسيكي جميل.'
+    : 'خيط صنارة شفاف — أنيق وعصري.';
+  document.getElementById('matIcon').textContent = mat==='thread' ? '🪢' : '💎';
+  document.getElementById('matLabel').textContent = mat==='thread' ? 'أسوارة بخيط عادي' : 'أسوارة بخيط صنارة';
+  const tl1 = document.getElementById('threadLine1'), tl2 = document.getElementById('threadLine2');
+  if (mat==='nylon') {
+    tl1.style.cssText = 'background:linear-gradient(90deg,rgba(200,220,255,.5),rgba(180,210,255,.3));height:2px;border-radius:2px;flex:1;transition:all .5s';
+    tl2.style.cssText = 'background:linear-gradient(90deg,rgba(180,210,255,.3),rgba(200,220,255,.5));height:2px;border-radius:2px;flex:1;transition:all .5s';
+  } else {
+    tl1.style.cssText = `background:linear-gradient(90deg,${state.color.hex},${state.color.hex}88);height:4px;border-radius:2px;flex:1;transition:all .5s`;
+    tl2.style.cssText = `background:linear-gradient(90deg,${state.color.hex}88,${state.color.hex});height:4px;border-radius:2px;flex:1;transition:all .5s`;
+  }
+  updatePrice();
+}
+
+// ══ PREVIEW ══
+function updatePreview() {
+  const raw = document.getElementById('nameInput').value;
+  state.name = raw.toUpperCase();
+  document.getElementById('charCount').textContent = `${raw.length} / 10`;
+  const preview = document.getElementById('beadPreview');
+  if (!state.name.trim()) {
+    preview.innerHTML = '<p class="text-sm opacity-40 italic">اكتب اسمك أعلاه →</p>';
+    updatePrice(); return;
+  }
+  preview.innerHTML = state.name.split('').map((l,i) =>
+    `${i>0?'<div class="spacer-bead"></div>':''}
+     <div class="letter-bead" style="background:${state.color.grad};animation-delay:${i*.06}s">${l}</div>`
+  ).join('');
+  if (state.material==='thread') {
+    document.getElementById('threadLine1').style.background = `linear-gradient(90deg,${state.color.hex},${state.color.hex}88)`;
+    document.getElementById('threadLine2').style.background = `linear-gradient(90deg,${state.color.hex}88,${state.color.hex})`;
+  }
+  updatePrice();
+}
+
+function updatePrice() {
+  const letterCount = state.name.replace(/\s/g,'').length;
+  const matUp = state.material==='nylon' ? PRICING.nylonUpgrade : 0;
+  const letterTotal = letterCount * PRICING.perLetter;
+  const total = PRICING.base + matUp + letterTotal;
+  document.getElementById('basePrice').textContent = `${PRICING.base} دج`;
+  document.getElementById('materialUpgrade').textContent = `+${matUp} دج`;
+  document.getElementById('letterCount').textContent = letterCount;
+  document.getElementById('letterPrice').textContent = `+${letterTotal} دج`;
+  document.getElementById('totalPrice').textContent = `${total} دج`;
+  document.getElementById('addBtnPrice').textContent = `${total} دج`;
+  return total;
+}
+
+// ══ PRODUCT GALLERY ══
+function buildProductGrid(filter='all') {
+  const grid = document.getElementById('productGrid');
+  const products = LOCAL_PRODUCTS.filter(p => filter==='all' || p.material===filter);
+  grid.innerHTML = products.map(p => {
+    const stars = '★'.repeat(p.rating)+'☆'.repeat(5-p.rating);
+    const letters = p.name.split('').map((l,i) =>
+      `<div class="letter-bead" style="background:${p.color.grad};width:28px;height:28px;font-size:.75rem;animation-delay:${i*.08}s">${l}</div>`
+    ).join(`<div style="width:6px;height:6px;border-radius:50%;background:rgba(200,180,210,.6);flex-shrink:0"></div>`);
+    const loved = state.wishlist.has(p.id);
+    return `
+      <div class="glass product-card reveal" data-material="${p.material}" style="padding:0;overflow:hidden">
+        <div class="overlay"></div>
+        <div class="bracelet-img" style="background:linear-gradient(135deg,${p.color.hex}22,${p.color.hex}44)">
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;justify-content:center;padding:10px">${letters}</div>
+          <div style="position:absolute;bottom:8px;right:10px;font-size:.7rem;opacity:.6;background:rgba(255,255,255,.5);border-radius:50px;padding:2px 8px;backdrop-filter:blur(4px)">
+            ${p.material==='nylon'?'💎 خيط صنارة':'🪢 خيط عادي'}
+          </div>
+          <button class="wish-btn" style="position:absolute;top:10px;right:10px;${loved?'background:rgba(255,100,130,.2);border-color:rgba(255,100,130,.5)':''}"
+            onclick="toggleWishProduct(${p.id},this)" title="مفضلة">${loved?'❤️':'🤍'}</button>
+        </div>
+        <div class="p-5">
+          <div class="flex items-start justify-between mb-2">
+            <div>
+              <h3 class="display-font text-xl font-semibold italic">${p.name}</h3>
+              <div class="flex items-center gap-1.5 mt-0.5">
+                <span class="stars text-xs">${stars}</span>
+                <span class="text-xs opacity-50">(${p.reviews})</span>
+              </div>
+            </div>
+            <span class="price-tag text-xl">${p.price}</span>
+          </div>
+          <p class="text-xs opacity-60 mb-4 leading-relaxed">${p.desc}</p>
+          <div class="flex items-center gap-2 mb-4">
+            <div class="w-4 h-4 rounded-full" style="background:${p.color.grad}"></div>
+            <span class="text-xs opacity-60">${p.color.name}</span>
+          </div>
+          <button class="btn-primary w-full py-2.5 text-sm" onclick="addProductToCart(${p.id})">
+            أضف للسلة +
+          </button>
+        </div>
+      </div>`;
+  }).join('');
+  setupScrollReveal();
+}
+
+function filterGallery(filter, btn) {
+  state.galleryFilter = filter;
+  document.querySelectorAll('.tab-pill').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  buildProductGrid(filter);
+}
+
+// ══ CART ══
+function addCustomToCart() {
+  if (!state.name.trim()) { showToast('✏️ اكتب اسمك أولاً!'); return; }
+  const price = updatePrice();
+  state.cart.push({ id:Date.now(), name:state.name, material:state.material,
+    color:state.color.name, colorGrad:state.color.grad, price, type:'custom' });
+  refreshCart(); showToast(`✨ "${state.name}" أُضيفت للسلة!`);
+}
+
+function addProductToCart(pid) {
+  const p = LOCAL_PRODUCTS.find(pr => pr.id===pid);
+  if (!p) return;
+  state.cart.push({ id:Date.now(), name:p.name, material:p.material,
+    color:p.color.name, colorGrad:p.color.grad, price:p.price, type:'ready' });
+  refreshCart(); showToast(`🎀 "${p.name}" أُضيفت للسلة!`);
+}
+
+function removeFromCart(id) {
+  state.cart = state.cart.filter(i => i.id!==id);
+  refreshCart();
+}
+
+function refreshCart() {
+  saveCartToStorage(); // حفظ السلة تلقائياً في كل مرة تتحدث فيها
+
+  const count = state.cart.length;
+  const badge = document.getElementById('cartBadge');
+  badge.style.display = count>0 ? 'flex' : 'none';
+  badge.textContent = count;
+  const total = state.cart.reduce((s,i) => s+i.price, 0);
+  document.getElementById('cartTotal').textContent = `${total} دج`;
+  document.getElementById('cartItems').innerHTML = count===0
+    ? `<div class="text-center py-12 opacity-50"><div class="text-4xl mb-3">🛍️</div><p class="text-sm">السلة فارغة</p></div>`
+    : state.cart.map(item => `
+        <div class="glass-sm p-4 mb-3 flex items-center gap-3">
+          <div class="w-10 h-10 rounded-full flex-shrink-0" style="background:${item.colorGrad}"></div>
+          <div class="flex-1 min-w-0">
+            <div class="font-semibold text-sm tracking-widest">${item.name}</div>
+            <div class="text-xs opacity-55">${item.material==='nylon'?'خيط صنارة':'خيط عادي'} · ${item.color}</div>
+          </div>
+          <div class="text-right">
+            <div class="font-semibold text-sm">${item.price} دج</div>
+            <button onclick="removeFromCart(${item.id})" class="text-xs opacity-40 hover:opacity-80 mt-1">حذف</button>
+          </div>
+        </div>`).join('');
+  document.getElementById('orderTotal').textContent = `${total} دج`;
+  const summaryLines = document.getElementById('orderSummaryLines');
+  summaryLines.innerHTML = count===0
+    ? '<p class="text-sm opacity-50 italic">لا يوجد عناصر بعد.</p>'
+    : state.cart.map(item => `
+        <div class="summary-line">
+          <span class="flex items-center gap-2">
+            <span class="w-3 h-3 rounded-full inline-block" style="background:${item.colorGrad}"></span>
+            <span>${item.name} <span class="opacity-50 text-xs">(${item.material==='nylon'?'صنارة':'خيط'})</span></span>
+          </span>
+          <span class="font-medium">${item.price} دج</span>
+        </div>`).join('');
+}
+
+function toggleCart() {
+  document.getElementById('cartPanel').classList.toggle('open');
+  document.getElementById('cartOverlay').classList.toggle('open');
+}
+function scrollToCheckout() {
+  toggleCart();
+  setTimeout(() => document.getElementById('order').scrollIntoView({behavior:'smooth'}), 300);
+}
+
+// ══ WISHLIST ══
+function toggleWish() {
+  const btn = document.getElementById('wishBtn');
+  const isLoved = btn.textContent === '❤️';
+  btn.textContent = isLoved ? '🤍' : '❤️';
+  btn.classList.toggle('loved', !isLoved);
+  showToast(isLoved ? '💔 أُزيلت من المفضلة' : '❤️ أُضيفت للمفضلة!');
+}
+function toggleWishProduct(id, btn) {
+  if (state.wishlist.has(id)) {
+    state.wishlist.delete(id);
+    btn.textContent = '🤍';
+    btn.classList.remove('loved');
+    showToast('💔 أُزيلت من المفضلة');
+  } else {
+    state.wishlist.add(id);
+    btn.textContent = '❤️';
+    btn.classList.add('loved');
+    showToast('❤️ أُضيفت للمفضلة!');
+  }
+}
+
+// ══ SHARE ══
+function shareDesign() {
+  const text = `تفضّلي أسوارتي المخصصة من Lumière!\nالاسم: ${state.name || 'اسمك'}\nاللون: ${state.color.name}\nالخيط: ${state.material==='thread'?'خيط عادي':'خيط صنارة'}`;
+  if (navigator.share) {
+    navigator.share({ title:'Lumière Bracelets', text }).catch(()=>{});
+  } else {
+    navigator.clipboard.writeText(text).then(() => showToast('📋 تم نسخ التصميم!'));
+  }
+}
+
+// ══ RATING ══
+function setRating(v) {
+  state.rating = v;
+  document.querySelectorAll('.star-input').forEach((s,i) => s.classList.toggle('lit', i<v));
+}
+function submitReview() {
+  if (!state.rating) { showToast('⚠️ اختر عدد النجوم أولاً'); return; }
+  const txt = document.getElementById('reviewText').value.trim();
+  if (!txt) { showToast('✏️ اكتب تقييمك أولاً'); return; }
+  showToast('✅ شكراً على تقييمك!');
+  document.getElementById('reviewText').value = '';
+  state.rating = 0;
+  document.querySelectorAll('.star-input').forEach(s => s.classList.remove('lit'));
+}
+
+// ══ ORDER SUBMIT ══
+async function submitOrder() {
+  const name = document.getElementById('custName').value.trim();
+  const phone = document.getElementById('custPhone').value.trim();
+  const address = document.getElementById('custAddress').value.trim();
+  const notes = document.getElementById('custNotes').value.trim();
+  if (!name)    { showToast('⚠️ أدخل اسمك الكامل'); return; }
+  if (!phone)   { showToast('⚠️ أدخل رقم هاتفك'); return; }
+  if (!address) { showToast('⚠️ أدخل عنوان التوصيل'); return; }
+  if (!state.cart.length) { showToast('⚠️ السلة فارغة!'); return; }
+
+  const total = state.cart.reduce((s,i) => s+i.price, 0);
+  const orderData = {
+    customerName: name, phone, address, notes,
+    items: state.cart.map(i => ({ name:i.name, material:i.material, color:i.color, price:i.price, type:i.type })),
+    total, currency: 'DZD',
+  };
+
+  // Try Firebase, fallback gracefully
+  let orderId = 'LOCAL-' + Date.now();
+  try {
+    if (window.saveOrderToFirestore) {
+      orderId = await window.saveOrderToFirestore(orderData);
+    }
+  } catch(e) {
+    console.warn('Firebase not configured, saving locally:', e.message);
+    const localOrders = JSON.parse(localStorage.getItem('lumiere_orders')||'[]');
+    localOrders.push({ id:orderId, ...orderData, status:'pending', createdAt: new Date().toISOString() });
+    localStorage.setItem('lumiere_orders', JSON.stringify(localOrders));
+  }
+
+  document.getElementById('orderFields').style.display = 'none';
+  document.getElementById('orderSummaryBox').style.display = 'none';
+  document.getElementById('successMsg').style.display = 'block';
+  document.getElementById('orderIdDisplay').textContent = `رقم الطلب: ${orderId}`;
+  
+  // -- تجهيز رسالة واتساب وفتحها للعميل --
+  const adminPhone = document.getElementById('settWhatsapp')?.value || "213000000000"; 
+  let msg = `*طلب جديد من Lumière* 🎀\n\n`;
+  msg += `*الاسم:* ${name}\n`;
+  msg += `*الهاتف:* ${phone}\n`;
+  msg += `*العنوان:* ${address}\n`;
+  if(notes) msg += `*ملاحظات:* ${notes}\n`;
+  msg += `\n*المنتجات:*\n`;
+  state.cart.forEach(item => {
+    msg += `- ${item.name} (${item.material === 'nylon' ? 'صنارة' : 'خيط عادي'}) | اللون: ${item.color} | السعر: ${item.price} دج\n`;
+  });
+  msg += `\n*المجموع الكلي:* ${total} دج\n`;
+  msg += `*رقم الطلب:* ${orderId}`;
+
+  const whatsappUrl = `https://wa.me/${adminPhone}?text=${encodeURIComponent(msg)}`;
+  window.open(whatsappUrl, '_blank');
+
+  state.cart = []; 
+  refreshCart(); // سيقوم بمسح السلة من LocalStorage بفضل التعديل السابق
+}
+
+function resetOrder() {
+  document.getElementById('successMsg').style.display = 'none';
+  document.getElementById('orderSummaryBox').style.display = '';
+  document.getElementById('orderFields').style.display = '';
+  ['custName','custPhone','custAddress','custNotes'].forEach(id => document.getElementById(id).value='');
+}
+
+// ══ AUTH ══
+function handleAuth() {
+  if (window._fbUser) {
+    Swal.fire({
+      title: 'تسجيل الخروج',
+      text: "هل أنت متأكد أنك تريد تسجيل الخروج من لوحة التحكم؟",
+      icon: 'question',
+      showCancelButton: true,
+      confirmButtonColor: '#e07ba0',
+      cancelButtonColor: '#a78bca',
+      confirmButtonText: 'نعم، تسجيل الخروج',
+      cancelButtonText: 'إلغاء',
+      background: 'rgba(255, 255, 255, 0.95)',
+      customClass: { popup: 'glass-sm rounded-3xl' }
+    }).then((result) => {
+      if (result.isConfirmed) window.firebaseLogout();
+    });
+  } else {
+    if (window.firebaseLogin) window.firebaseLogin();
+    else showToast('⚠️ Firebase غير مهيّأ بعد');
+  }
+}
+
+// ══ ADMIN PANEL ══
+function openAdminPanel() {
+  if (!window._fbUser || window._fbUser.email !== 'attouabdelkarim2@gmail.com') {
+    showToast('⚠️ هذه اللوحة للمدير فقط'); return;
+  }
+  document.getElementById('adminPanel').classList.add('open');
+  window._adminOpen = true;
+  if (window._fbUser.photoURL) document.getElementById('adminAvatar').src = window._fbUser.photoURL;
+  document.getElementById('adminName').textContent = window._fbUser.email;
+  adminTab('dashboard');
+}
+
+function closeAdminPanel() {
+  document.getElementById('adminPanel').classList.remove('open');
+  window._adminOpen = false;
+  if (unsubOrders) { unsubOrders(); unsubOrders = null; }
+  if (unsubProducts) { unsubProducts(); unsubProducts = null; }
+}
+
+function adminTab(tab) {
+  document.querySelectorAll('.admin-section').forEach(s => s.style.display='none');
+  document.querySelectorAll('.admin-nav-item').forEach(b => b.classList.remove('active'));
+  document.getElementById('admin-'+tab).style.display = '';
+  document.getElementById('tab-'+tab)?.classList.add('active');
+
+  if (tab==='dashboard') loadDashboard();
+  else if (tab==='orders') loadOrders();
+  else if (tab==='products') loadAdminProducts();
+  else if (tab==='customers') loadCustomers();
+  else if (tab==='analytics') loadAnalytics();
+}
+
+// Dashboard
+async function loadDashboard() {
+  let stats = { totalOrders:0, totalRevenue:0, pendingOrders:0, completedOrders:0 };
+  try {
+    if (window.loadStats) stats = await window.loadStats();
+  } catch(e) {
+    const lo = JSON.parse(localStorage.getItem('lumiere_orders')||'[]');
+    stats.totalOrders = lo.length;
+    stats.totalRevenue = lo.reduce((s,o) => s+(o.total||0), 0);
+    stats.pendingOrders = lo.filter(o=>o.status==='pending').length;
+    stats.completedOrders = lo.filter(o=>o.status==='completed').length;
+  }
+  document.getElementById('statTotal').textContent = stats.totalOrders;
+  document.getElementById('statRevenue').textContent = (stats.totalRevenue||0).toLocaleString('ar-DZ') + ' دج';
+  document.getElementById('statPending').textContent = stats.pendingOrders || 0;
+  document.getElementById('statCompleted').textContent = stats.completedOrders || 0;
+
+  let orders = state.allOrders.slice(0,5);
+  if (!orders.length) {
+    const lo = JSON.parse(localStorage.getItem('lumiere_orders')||'[]');
+    orders = lo.slice(-5).reverse();
+  }
+  document.getElementById('recentOrdersList').innerHTML = orders.length ? orders.map(o => `
+    <div class="flex items-center justify-between p-3 rounded-xl" style="background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.06)">
+      <div>
+        <div class="text-white text-sm font-medium">${o.customerName || '—'}</div>
+        <div class="text-white/40 text-xs">${o.phone||''}</div>
+      </div>
+      <div class="text-right">
+        <div class="text-white text-sm">${(o.total||0).toLocaleString('ar-DZ')} دج</div>
+        <span class="status-badge status-${o.status||'pending'} text-xs">${statusLabel(o.status||'pending')}</span>
+      </div>
+    </div>`).join('') : '<p class="text-white/30 text-sm">لا توجد طلبات بعد.</p>';
+
+  const all = [...state.allOrders, ...JSON.parse(localStorage.getItem('lumiere_orders')||'[]')];
+  const customCount = all.filter(o => o.items?.some(i=>i.type==='custom')).length || 0;
+  const readyCount = all.filter(o => o.items?.some(i=>i.type==='ready')).length || 0;
+  const totalCount = customCount+readyCount||1;
+  document.getElementById('salesBreakdown').innerHTML = `
+    <div>
+      <div class="flex justify-between text-white/60 text-xs mb-1"><span>✦ مخصص</span><span>${customCount}</span></div>
+      <div class="mini-bar" style="width:${(customCount/totalCount*100).toFixed(0)}%"></div>
+    </div>
+    <div>
+      <div class="flex justify-between text-white/60 text-xs mb-1"><span>✦ جاهز</span><span>${readyCount}</span></div>
+      <div class="mini-bar" style="width:${(readyCount/totalCount*100).toFixed(0)}%;background:linear-gradient(90deg,#10b981,#34d399)"></div>
+    </div>`;
+}
+
+// Orders
+function loadOrders() {
+  const renderOrders = (orders) => {
+    state.allOrders = orders;
+    document.getElementById('newOrderDot').style.display = orders.some(o=>o.status==='pending') ? 'inline-block' : 'none';
+    document.getElementById('ordersCount').textContent = `${orders.length} طلب`;
+    renderOrdersTable(orders);
+  };
+  try {
+    if (window.listenOrders) {
+      if (unsubOrders) unsubOrders();
+      unsubOrders = window.listenOrders(renderOrders);
+    } else throw new Error('no firebase');
+  } catch(e) {
+    const lo = JSON.parse(localStorage.getItem('lumiere_orders')||'[]').reverse();
+    renderOrders(lo);
+  }
+}
+
+function renderOrdersTable(orders) {
+  const search = (document.getElementById('orderSearch')?.value||'').toLowerCase();
+  const sf = document.getElementById('statusFilter')?.value||'';
+  const filtered = orders.filter(o => {
+    const matchSearch = !search || (o.customerName||'').toLowerCase().includes(search) || (o.phone||'').includes(search);
+    const matchStatus = !sf || o.status===sf;
+    return matchSearch && matchStatus;
+  });
+  document.getElementById('ordersCount').textContent = `${filtered.length} طلب`;
+  document.getElementById('ordersTableBody').innerHTML = filtered.length ? filtered.map((o,idx) => `
+    <tr>
+      <td><span class="text-white/40 text-xs">#${idx+1}</span></td>
+      <td><span class="text-white font-medium">${o.customerName||'—'}</span></td>
+      <td class="text-white/70">${o.phone||'—'}</td>
+      <td class="text-white/60 text-xs max-w-32 truncate">${(o.items||[]).map(i=>i.name).join(', ')||'—'}</td>
+      <td class="text-white font-medium">${(o.total||0).toLocaleString('ar-DZ')} دج</td>
+      <td>
+        <select onchange="window.updateOrderStatus?.('${o.id}',this.value)||updateLocalOrderStatus('${o.id}',this.value)"
+          class="status-badge status-${o.status||'pending'} cursor-pointer text-xs border-0 outline-none" style="background:transparent">
+          <option value="pending" ${o.status==='pending'?'selected':''}>⏳ معلّق</option>
+          <option value="processing" ${o.status==='processing'?'selected':''}>⚙️ معالجة</option>
+          <option value="completed" ${o.status==='completed'?'selected':''}>✅ مكتمل</option>
+          <option value="cancelled" ${o.status==='cancelled'?'selected':''}>❌ ملغى</option>
+        </select>
+      </td>
+      <td class="text-white/40 text-xs">${o.createdAt ? (o.createdAt.toDate?.()?.toLocaleDateString('ar-DZ') || new Date(o.createdAt).toLocaleDateString('ar-DZ')) : '—'}</td>
+      <td class="flex gap-2">
+        <button class="admin-btn-sm" onclick="viewOrderDetail('${o.id}')">👁</button>
+        <button class="admin-btn-danger" onclick="window.deleteOrder?.('${o.id}')||deleteLocalOrder('${o.id}')">🗑</button>
+      </td>
+    </tr>`).join('')
+    : '<tr><td colspan="8" class="text-center py-12 text-white/30">لا توجد طلبات مطابقة</td></tr>';
+}
+
+function filterOrders() { renderOrdersTable(state.allOrders); }
+
+function updateLocalOrderStatus(id, status) {
+  const orders = JSON.parse(localStorage.getItem('lumiere_orders')||'[]');
+  const o = orders.find(x=>x.id===id); if(o) o.status = status;
+  localStorage.setItem('lumiere_orders', JSON.stringify(orders));
+  showToast('✅ تم تحديث الحالة');
+}
+
+async function deleteLocalOrder(id) {
+  const result = await Swal.fire({
+    title: 'هل أنت متأكد؟',
+    text: "لن تتمكن من استرجاع هذا الطلب!",
+    icon: 'warning',
+    showCancelButton: true,
+    confirmButtonColor: '#dc2626',
+    cancelButtonColor: '#a78bca',
+    confirmButtonText: 'نعم، احذفه!',
+    cancelButtonText: 'إلغاء',
+    background: 'rgba(255, 255, 255, 0.95)',
+    customClass: { popup: 'glass-sm rounded-3xl' }
+  });
+
+  if (result.isConfirmed) {
+    const orders = JSON.parse(localStorage.getItem('lumiere_orders')||'[]').filter(x=>x.id!==id);
+    localStorage.setItem('lumiere_orders', JSON.stringify(orders));
+    state.allOrders = state.allOrders.filter(x=>x.id!==id);
+    renderOrdersTable(state.allOrders);
+    showToast('🗑️ تم حذف الطلب');
+  }
+}
+
+function viewOrderDetail(id) {
+  const o = state.allOrders.find(x=>x.id===id);
+  if(!o) return;
+  alert(`تفاصيل الطلب:\n\nالاسم: ${o.customerName}\nالهاتف: ${o.phone}\nالعنوان: ${o.address}\nالملاحظات: ${o.notes||'—'}\n\nالمنتجات:\n${(o.items||[]).map(i=>`- ${i.name} (${i.material}) — ${i.price} دج`).join('\n')}\n\nالمجموع: ${o.total} دج\nالحالة: ${statusLabel(o.status)}`);
+}
+
+function statusLabel(s) { return {pending:'⏳ معلّق',processing:'⚙️ معالجة',completed:'✅ مكتمل',cancelled:'❌ ملغى'}[s]||s; }
+
+// Admin Products
+function loadAdminProducts() {
+  const renderProducts = (prods) => {
+    document.getElementById('productsGrid').innerHTML = prods.length ? prods.map(p => `
+      <div class="admin-stat-card flex flex-col gap-2">
+        <div class="flex items-center justify-between">
+          <div class="text-white font-medium">${p.name}</div>
+          <div class="text-purple-400 text-sm">${(p.price||0).toLocaleString('ar-DZ')} دج</div>
+        </div>
+        <div class="text-white/40 text-xs">${p.material==='nylon'?'💎 صنارة':'🪢 خيط'} · ${p.color||''} · ⭐${p.rating||5}</div>
+        <p class="text-white/50 text-xs">${p.desc||''}</p>
+        <div class="flex gap-2 mt-1">
+          <button class="admin-btn-sm" onclick="editProduct(${JSON.stringify(p).replace(/"/g,'&quot;')})">✏️ تعديل</button>
+          <button class="admin-btn-danger" onclick="window.deleteProduct?.('${p.id}')">${'🗑️'} حذف</button>
+        </div>
+      </div>`).join('')
+      : '<p class="text-white/30 text-sm">لا توجد منتجات في Firebase بعد.</p>';
+  };
+  try {
+    if (window.listenProducts) {
+      if (unsubProducts) unsubProducts();
+      unsubProducts = window.listenProducts(renderProducts);
+    } else throw new Error();
+  } catch(e) {
+    renderProducts(LOCAL_PRODUCTS.map(p => ({ ...p, color: p.color.name, colorHex: p.color.hex })));
+  }
+}
+
+function openProductForm() {
+  document.getElementById('productForm').style.display = '';
+  document.getElementById('productFormTitle').textContent = 'إضافة منتج جديد';
+  ['pName','pPrice','pColor','pColorHex','pDesc','pRating'].forEach(id => document.getElementById(id).value='');
+  document.getElementById('pEditId').value='';
+}
+function closeProductForm() { document.getElementById('productForm').style.display='none'; }
+function editProduct(p) {
+  document.getElementById('productForm').style.display='';
+  document.getElementById('productFormTitle').textContent='تعديل المنتج';
+  document.getElementById('pName').value = p.name||'';
+  document.getElementById('pPrice').value = p.price||'';
+  document.getElementById('pMaterial').value = p.material||'thread';
+  document.getElementById('pColor').value = p.color||'';
+  document.getElementById('pColorHex').value = p.colorHex||'';
+  document.getElementById('pRating').value = p.rating||5;
+  document.getElementById('pDesc').value = p.desc||'';
+  document.getElementById('pEditId').value = p.id||'';
+}
+async function submitProductForm() {
+  const data = {
+    name: document.getElementById('pName').value.trim(),
+    price: +document.getElementById('pPrice').value,
+    material: document.getElementById('pMaterial').value,
+    color: document.getElementById('pColor').value.trim(),
+    colorHex: document.getElementById('pColorHex').value.trim(),
+    rating: +document.getElementById('pRating').value||5,
+    desc: document.getElementById('pDesc').value.trim(),
+  };
+  const editId = document.getElementById('pEditId').value;
+  if (editId) data.id = editId;
+  if (!data.name||!data.price) { showToast('⚠️ أدخل الاسم والسعر'); return; }
+  try {
+    if (window.saveProduct) await window.saveProduct(data);
+    else showToast('⚠️ Firebase غير مهيّأ');
+  } catch(e) { showToast('❌ خطأ: '+e.message); }
+  closeProductForm();
+}
+
+// Customers
+function loadCustomers() {
+  const all = [...state.allOrders, ...JSON.parse(localStorage.getItem('lumiere_orders')||'[]')];
+  const map = {};
+  all.forEach(o => {
+    const k = o.phone||o.customerName||'unknown';
+    if (!map[k]) map[k] = { name:o.customerName, phone:o.phone, count:0, total:0 };
+    map[k].count++;
+    map[k].total += o.total||0;
+  });
+  const customers = Object.values(map).sort((a,b)=>b.total-a.total);
+  document.getElementById('customersList').innerHTML = customers.length ? customers.map(c => `
+    <div class="flex items-center justify-between p-4 rounded-xl" style="background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.06)">
+      <div class="flex items-center gap-3">
+        <div class="w-10 h-10 rounded-full flex items-center justify-center text-white font-medium"
+          style="background:linear-gradient(135deg,#7c3aed,#a78bca)">${(c.name||'?')[0].toUpperCase()}</div>
+        <div>
+          <div class="text-white text-sm font-medium">${c.name||'—'}</div>
+          <div class="text-white/40 text-xs">${c.phone||'—'}</div>
+        </div>
+      </div>
+      <div class="text-right">
+        <div class="text-white text-sm">${c.total.toLocaleString('ar-DZ')} دج</div>
+        <div class="text-white/40 text-xs">${c.count} طلب</div>
+      </div>
+    </div>`).join('')
+    : '<p class="text-white/30 text-sm">لا يوجد عملاء بعد.</p>';
+}
+
+// Analytics
+function loadAnalytics() {
+  const all = [...state.allOrders, ...JSON.parse(localStorage.getItem('lumiere_orders')||'[]')];
+  const items = all.flatMap(o => o.items||[]);
+
+  const prodCount = {};
+  items.forEach(i => { prodCount[i.name] = (prodCount[i.name]||0)+1; });
+  const sortedProds = Object.entries(prodCount).sort((a,b)=>b[1]-a[1]).slice(0,5);
+  const maxP = sortedProds[0]?.[1]||1;
+  document.getElementById('topProducts').innerHTML = sortedProds.length ? sortedProds.map(([n,c]) => `
+    <div>
+      <div class="flex justify-between text-white/60 text-xs mb-1"><span>${n}</span><span>${c}</span></div>
+      <div class="mini-bar" style="width:${(c/maxP*100).toFixed(0)}%"></div>
+    </div>`).join('') : '<p class="text-white/30 text-xs">لا بيانات بعد</p>';
+
+  const colCount = {};
+  items.forEach(i => { colCount[i.color] = (colCount[i.color]||0)+1; });
+  const sortedCols = Object.entries(colCount).sort((a,b)=>b[1]-a[1]).slice(0,5);
+  const maxC = sortedCols[0]?.[1]||1;
+  document.getElementById('topColors').innerHTML = sortedCols.length ? sortedCols.map(([n,c]) => `
+    <div>
+      <div class="flex justify-between text-white/60 text-xs mb-1"><span>${n}</span><span>${c}</span></div>
+      <div class="mini-bar" style="width:${(c/maxC*100).toFixed(0)}%;background:linear-gradient(90deg,#e07ba0,#a78bca)"></div>
+    </div>`).join('') : '<p class="text-white/30 text-xs">لا بيانات بعد</p>';
+
+  const threadC = items.filter(i=>i.material==='thread').length||0;
+  const nylonC = items.filter(i=>i.material==='nylon').length||0;
+  const totalM = threadC+nylonC||1;
+  document.getElementById('materialStats').innerHTML = `
+    <div>
+      <div class="flex justify-between text-white/60 text-xs mb-1"><span>🪢 خيط عادي</span><span>${threadC} (${(threadC/totalM*100).toFixed(0)}%)</span></div>
+      <div class="mini-bar" style="width:${(threadC/totalM*100).toFixed(0)}%"></div>
+    </div>
+    <div>
+      <div class="flex justify-between text-white/60 text-xs mb-1"><span>💎 خيط صنارة</span><span>${nylonC} (${(nylonC/totalM*100).toFixed(0)}%)</span></div>
+      <div class="mini-bar" style="width:${(nylonC/totalM*100).toFixed(0)}%;background:linear-gradient(90deg,#38bdf8,#818cf8)"></div>
+    </div>`;
+
+  const avg = all.length ? Math.round(all.reduce((s,o)=>s+(o.total||0),0)/all.length) : 0;
+  document.getElementById('avgOrder').textContent = avg.toLocaleString('ar-DZ');
+}
+
+// Settings
+function savePricingSettings() {
+  PRICING.base = +document.getElementById('settBasePrice').value || 1200;
+  PRICING.nylonUpgrade = +document.getElementById('settNylonUpgrade').value || 500;
+  PRICING.perLetter = +document.getElementById('settPerLetter').value || 50;
+  localStorage.setItem('lumiere_pricing', JSON.stringify(PRICING));
+  updatePrice();
+  showToast('✅ تم حفظ الأسعار');
+}
+function saveContactSettings() { showToast('✅ تم حفظ معلومات التواصل'); }
+
+// ══ MOBILE MENU ══
+function toggleMobileMenu() { document.getElementById('mobileMenu').classList.toggle('open'); }
+
+// ══ TOAST (SweetAlert2) ══
+const Toast = Swal.mixin({
+  toast: true,
+  position: 'bottom',
+  showConfirmButton: false,
+  timer: 3000,
+  timerProgressBar: true,
+  background: 'rgba(255, 255, 255, 0.95)',
+  backdrop: 'transparent',
+  color: 'var(--text)',
+  customClass: {
+    popup: 'glass-sm rounded-full border border-white/70 shadow-2xl px-4 py-2'
+  },
+  didOpen: (toast) => {
+    toast.addEventListener('mouseenter', Swal.stopTimer);
+    toast.addEventListener('mouseleave', Swal.resumeTimer);
+  }
+});
+
+function showToast(msg) {
+  let iconType = 'success';
+  if (msg.includes('⚠️') || msg.includes('❌') || msg.includes('✏️')) iconType = 'error';
+  else if (msg.includes('💔') || msg.includes('🗑️')) iconType = 'info';
+
+  Toast.fire({
+    icon: iconType,
+    title: `<span style="font-family: 'DM Sans', sans-serif; font-size: 0.95rem;">${msg}</span>`
+  });
+}
+
+// ══ SCROLL REVEAL ══
+function setupScrollReveal() {
+  const obs = new IntersectionObserver((entries) => {
+    entries.forEach((e,i) => {
+      if (e.isIntersecting) setTimeout(() => e.target.classList.add('visible'), i*80);
+    });
+  }, { threshold:.1, rootMargin:'0px 0px -50px 0px' });
+  document.querySelectorAll('.reveal').forEach(el => obs.observe(el));
+}
+
+// ══ NAVBAR SCROLL EFFECT ══
+window.addEventListener('scroll', () => {
+  const nav = document.querySelector('nav');
+  if (window.scrollY > 50) {
+    nav.style.padding = '5px 0';
+    nav.style.background = 'rgba(255, 255, 255, 0.85)';
+    nav.style.boxShadow = '0 4px 30px rgba(180, 140, 180, 0.2)';
+  } else {
+    nav.style.padding = '0';
+    nav.style.background = 'rgba(255, 255, 255, 0.25)';
+    nav.style.boxShadow = '0 2px 20px rgba(180, 140, 180, 0.10)';
+  }
+});
+
+document.addEventListener('DOMContentLoaded', init);
+</script>
+</body>
+</html>
